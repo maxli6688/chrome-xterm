@@ -43,11 +43,13 @@ window.addEventListener('message', function(event) {
   if (event.data.type === 'WEBSOCKET_DATA') {
     console.log('[Content] 收到WebSocket数据:', event.data);
     
+    const parsedMessage = xtermController.handleMessageData(event.data.data);
+    
     safeSendMessage({
       type: 'WEBSOCKET_DATA',
       data: {
         url: event.data.url,
-        message: typeof event.data.data === 'string' ? event.data.data : '[Binary]',
+        message: parsedMessage,
         timestamp: event.data.timestamp
       }
     });
@@ -920,6 +922,41 @@ class XTermController {
   
   // WebSocket拦截已在文件开头立即执行，这里不需要重复实现
   
+  handleMessageData(data) {
+    if (!data || typeof data !== 'string') return '[Invalid Data]';
+    
+    try {
+      const messageType = data[0];
+      const payload = data.slice(1);
+      
+      switch (messageType) {
+        case '1': // 终端输出
+          const decoded = atob(payload);
+          const bytes = Uint8Array.from(decoded, c => c.charCodeAt(0));
+          const text = new TextDecoder('utf-8').decode(bytes);
+          console.log('[Content] 解析终端输出:', text);
+          return text;
+        case '2':
+        case '3':
+        case '4':
+          return `[Control Message Type ${messageType}]`;
+        case '5':
+          return '[Connection Close]';
+        default:
+          // 可能是JSON登录数据
+          try {
+            const jsonData = JSON.parse(data);
+            return `[Login Data: ${JSON.stringify(jsonData)}]`;
+          } catch {
+            return data;
+          }
+      }
+    } catch (error) {
+      console.log('[Content] 解析消息失败:', error);
+      return data;
+    }
+  }
+
   analyzeWebSocketData(data) {
     // 过滤控制字符和空数据
     if (!data || data.length === 0) return;
@@ -968,7 +1005,8 @@ class XTermController {
         }
       });
       
-      this.analyzeWebSocketData(message);
+      const parsedMessage = this.handleMessageData(message);
+      this.analyzeWebSocketData(parsedMessage);
     } catch (error) {
       console.log('[Content] 处理拦截消息失败:', error);
     }
