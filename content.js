@@ -227,7 +227,13 @@ class XTermController {
   async sendCommand(terminalId, command) {
     const terminal = this.terminals.get(terminalId);
     if (!terminal) {
-      console.error(`终端 ${terminalId} 不存在`);
+      console.error(`终端 ${terminalId} 不存在，当前终端:`, Array.from(this.terminals.keys()));
+      // 尝试使用第一个可用终端
+      const firstTerminal = this.terminals.values().next().value;
+      if (firstTerminal) {
+        console.log(`使用第一个可用终端: ${firstTerminal.id}`);
+        return this.sendCommand(firstTerminal.id, command);
+      }
       return false;
     }
 
@@ -732,6 +738,11 @@ class XTermController {
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       switch (request.type) {
         case 'GET_TERMINALS':
+          const terminalList = Array.from(this.terminals.entries()).map(([id, terminal]) => ({
+            id,
+            element: terminal.element.tagName + '.' + terminal.element.className
+          }));
+          console.log('[Content] 返回终端列表:', terminalList);
           sendResponse(Array.from(this.terminals.keys()));
           break;
           
