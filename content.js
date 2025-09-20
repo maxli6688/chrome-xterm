@@ -1,37 +1,116 @@
+// 注入脚本到页面上下文中拦截WebSocket
+console.log('[Content] 开始注入WebSocket拦截脚本');
+
+const script = document.createElement('script');
+script.src = chrome.runtime.getURL('inject.js');
+script.onload = function() {
+  console.log('[Content] 注入脚本加载完成');
+  this.remove();
+};
+(document.head || document.documentElement).appendChild(script);
+
+// 检查插件上下文是否有效
+function isExtensionContextValid() {
+  try {
+    return chrome.runtime && chrome.runtime.id;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 安全发送消息
+function safeSendMessage(message) {
+  if (!isExtensionContextValid()) {
+    console.log('[Content] 插件上下文已失效，跳过消息发送');
+    return;
+  }
+  
+  try {
+    chrome.runtime.sendMessage(message).catch(error => {
+      if (error.message.includes('Extension context invalidated')) {
+        console.log('[Content] 插件上下文失效，停止发送消息');
+      }
+    });
+  } catch (error) {
+    console.log('[Content] 发送消息失败:', error.message);
+  }
+}
+
+// 监听来自注入脚本的消息
+window.addEventListener('message', function(event) {
+  if (event.source !== window) return;
+  
+  if (event.data.type === 'WEBSOCKET_DATA') {
+    console.log('[Content] 收到WebSocket数据:', event.data);
+    
+    safeSendMessage({
+      type: 'WEBSOCKET_DATA',
+      data: {
+        url: event.data.url,
+        message: typeof event.data.data === 'string' ? event.data.data : '[Binary]',
+        timestamp: event.data.timestamp
+      }
+    });
+  }
+  
+  if (event.data.type === 'WEBSOCKET_SEND') {
+    console.log('[Content] 收到WebSocket发送:', event.data);
+    
+    safeSendMessage({
+      type: 'WEBSOCKET_SEND',
+      data: {
+        url: event.data.url,
+        message: typeof event.data.data === 'string' ? event.data.data : '[Binary]',
+        timestamp: event.data.timestamp
+      }
+    });
+  }
+});
+
 class XTermController {
   constructor() {
     this.terminals = new Map();
     this.commandQueue = [];
     this.isProcessing = false;
+    this.interceptedSockets = new Map();
     this.init();
   }
 
   init() {
+    // WebSocket拦截已在文件开头立即执行
+    this.interceptXTerm();
+    
+    // 等待DOM准备好后再进行DOM相关操作
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        this.initDOMOperations();
+      });
+    } else {
+      this.initDOMOperations();
+    }
+    
+    this.setupMessageListener();
+    this.checkInterceptionStatus();
+  }
+  
+  initDOMOperations() {
+    console.log('[Content] DOM准备完成，开始DOM相关操作');
     this.detectTerminals();
     this.setupMutationObserver();
-    this.setupMessageListener();
   }
 
   detectTerminals() {
-    // 更精确的xterm检测
+    // 只检测真正的xterm终端容器
     const candidates = new Set();
     
-    // 优先检测真正的xterm实例
+    // 查找包含xterm-screen的元素（这是真正的终端）
     document.querySelectorAll('.xterm').forEach(el => {
       if (this.isValidTerminal(el)) {
         candidates.add(el);
       }
     });
     
-    // 如果没找到，再检测其他可能的终端
-    if (candidates.size === 0) {
-      document.querySelectorAll('.terminal, [class*="xterm"], [id*="terminal"]').forEach(el => {
-        if (this.isValidTerminal(el)) {
-          candidates.add(el);
-        }
-      });
-    }
-    
+    console.log(`[Content] 检测到 ${candidates.size} 个候选终端`);
     candidates.forEach(el => this.registerTerminal(el));
   }
 
@@ -44,149 +123,105 @@ class XTermController {
     // 检查是否已经被注册过
     const existingId = element.dataset.xtermControllerId;
     if (existingId && this.terminals.has(existingId)) {
+      console.log('[Content] 终端已注册，跳过:', existingId);
       return false;
     }
     
-    // 检查是否包含终端特征
-    const hasTerminalContent = element.textContent && element.textContent.length > 0;
-    const hasXTermClass = element.classList.contains('xterm') || element.querySelector('.xterm-screen');
+    // 必须包含xterm-screen子元素才是真正的终端
+    const hasXTermScreen = element.querySelector('.xterm-screen');
+    if (!hasXTermScreen) {
+      console.log('[Content] 元素缺少xterm-screen，跳过');
+      return false;
+    }
     
-    return hasTerminalContent || hasXTermClass;
+    // 检查是否是顶层终端容器（避免检测到子元素）
+    const isTopLevel = !element.closest('.xterm')?.querySelector('.xterm-screen') || 
+                      element.closest('.xterm') === element;
+    
+    if (!isTopLevel) {
+      console.log('[Content] 不是顶层终端容器，跳过');
+      return false;
+    }
+    
+    console.log('[Content] 发现有效终端:', element.className);
+    return true;
   }
 
   registerTerminal(element) {
+    // 检查是否已经有相同的终端元素
+    for (let [id, terminal] of this.terminals) {
+      if (terminal.element === element) {
+        console.log(`[Content] 终端元素已存在: ${id}`);
+        return;
+      }
+    }
+    
     const terminalId = this.generateTerminalId(element);
     
-    if (!this.terminals.has(terminalId)) {
-      // 标记元素避免重复检测
-      element.dataset.xtermControllerId = terminalId;
-      
-      const terminal = {
-        id: terminalId,
-        element: element,
-        instance: this.getXTermInstance(element),
-        lastOutput: '',
-        commandHistory: []
-      };
-      
-      this.terminals.set(terminalId, terminal);
-      console.log(`[Content] 检测到终端: ${terminalId}`);
-      
-      // 监听终端输出
-      this.monitorTerminalOutput(terminal);
-    }
+    // 标记元素避免重复检测
+    element.dataset.xtermControllerId = terminalId;
+    
+    const terminal = {
+      id: terminalId,
+      element: element,
+      instance: this.getXTermInstance(element),
+      lastOutput: '',
+      commandHistory: []
+    };
+    
+    this.terminals.set(terminalId, terminal);
+    console.log(`[Content] 注册新终端: ${terminalId}`);
+    console.log(`[Content] 当前终端总数: ${this.terminals.size}`);
+    
+    // 监听终端输出
+    this.monitorTerminalOutput(terminal);
   }
 
+  /**
+   * 获取xterm实例 - 专门用于发送命令
+   * 这个方法查找页面中真实的xterm.js实例，用于直接调用write()方法发送命令
+   * 与WebSocket拦截功能完全独立，不会相互影响
+   * 
+   * @param {Element} element - 终端DOM元素
+   * @returns {Object|null} xterm实例对象，包含write()方法用于发送命令
+   */
   getXTermInstance(element) {
-    console.log('[Content] 开始查找xterm实例');
-    console.log('[Content] 元素信息:', element.tagName, element.className, element.id);
+    console.log('[Content] 开始查找xterm实例用于发送命令');
     
-    // 检查元素的所有属性（包括不可枚举的）
-    const allProps = [];
-    for (let prop in element) {
-      allProps.push(prop);
-    }
-    console.log('[Content] 元素所有属性:', allProps.filter(p => p.includes('term') || p.includes('xterm')));
-    
-    // 尝试多种方式获取xterm实例
+    // 在元素及其属性中查找xterm实例
+    // 这些是常见的xterm实例存储属性名
     const possibleKeys = ['_xterm', 'terminal', '__xterm', 'xterm', '_terminal', 'xtermjs', 'term'];
     
-    // 检查当前元素
+    // 首先在当前元素上查找
     for (let key of possibleKeys) {
       if (element[key]) {
-        console.log(`[Content] 在元素上找到xterm实例: ${key}`, element[key]);
+        console.log(`[Content] 在元素上找到xterm实例: ${key}`);
         return element[key];
       }
     }
     
-    // 检查canvas元素（xterm通常渲染到canvas）
-    const canvas = element.querySelector('canvas');
-    if (canvas) {
-      console.log('[Content] 找到canvas元素:', canvas);
-      for (let key of possibleKeys) {
-        if (canvas[key]) {
-          console.log(`[Content] 在canvas上找到xterm实例: ${key}`);
-          return canvas[key];
-        }
-      }
-    }
-    
-    // 检查所有子元素
+    // 然后在子元素上查找
     const children = element.querySelectorAll('*');
-    console.log(`[Content] 检查 ${children.length} 个子元素`);
     for (let child of children) {
       for (let key of possibleKeys) {
         if (child[key] && typeof child[key] === 'object') {
-          console.log(`[Content] 在子元素上找到实例: ${key}`, child[key]);
+          // 验证是否为有效的xterm实例（必须有write或buffer方法）
           if (child[key].write || child[key].buffer) {
+            console.log(`[Content] 在子元素上找到xterm实例: ${key}`);
             return child[key];
           }
         }
       }
     }
     
-    console.log('[Content] 未找到xterm实例，返回null');
+    console.log('[Content] 未找到xterm实例');
     return null;
   }
 
   monitorTerminalOutput(terminal) {
-    console.log('[Content] 开始监控终端输出');
-    console.log('[Content] 终端实例:', terminal.instance);
-    
-    // 方法1: 使用xterm实例的API监听
-    if (terminal.instance) {
-      console.log('[Content] 使用xterm实例监听');
-      console.log('[Content] xterm实例属性:', Object.keys(terminal.instance));
-      
-      // 检查可用的API方法
-      console.log('[Content] onData方法:', typeof terminal.instance.onData);
-      console.log('[Content] onWriteParsed方法:', typeof terminal.instance.onWriteParsed);
-      console.log('[Content] buffer属性:', terminal.instance.buffer);
-      
-      // 监听xterm的数据事件
-      if (terminal.instance.onData) {
-        console.log('[Content] 设置onData监听器');
-        terminal.instance.onData(data => {
-          console.log('[Content] xterm onData:', data);
-        });
-      } else {
-        console.log('[Content] onData方法不存在');
-      }
-      
-      // 监听xterm的写入事件
-      if (terminal.instance.onWriteParsed) {
-        console.log('[Content] 设置onWriteParsed监听器');
-        terminal.instance.onWriteParsed(() => {
-          console.log('[Content] onWriteParsed触发');
-          const currentOutput = this.getXTermBuffer(terminal.instance);
-          if (currentOutput !== terminal.lastOutput) {
-            const newContent = currentOutput.slice(terminal.lastOutput.length);
-            console.log('[Content] xterm输出变化:', JSON.stringify(newContent));
-            terminal.lastOutput = currentOutput;
-            this.analyzeOutput(terminal, currentOutput, newContent);
-          }
-        });
-      } else {
-        console.log('[Content] onWriteParsed方法不存在');
-      }
-      
-      // 轮询检查xterm buffer
-      console.log('[Content] 启动轮询检查');
-      setInterval(() => {
-        const currentOutput = this.getXTermBuffer(terminal.instance);
-        console.log('[Content] 轮询检查 - 当前输出长度:', currentOutput.length);
-        if (currentOutput !== terminal.lastOutput) {
-          const newContent = currentOutput.slice(terminal.lastOutput.length);
-          console.log('[Content] 轮询检测到xterm输出变化:', JSON.stringify(newContent));
-          terminal.lastOutput = currentOutput;
-          this.analyzeOutput(terminal, currentOutput, newContent);
-        }
-      }, 500);
-    } else {
-      console.log('[Content] 未xterm实例，使用DOM监听');
-      // 备用方案: DOM监听
-      this.fallbackDOMMonitor(terminal);
-    }
+    console.log('[Content] 使用DOM监听方式，不依赖xterm实例');
+    // 直接使用DOM监听，避免与拦截系统冲突
+    this.fallbackDOMMonitor(terminal);
   }
 
   async sendCommand(terminalId, command) {
@@ -534,7 +569,7 @@ class XTermController {
     }
 
     // 发送分析结果到sidepanel
-    chrome.runtime.sendMessage({
+    safeSendMessage({
       type: 'OUTPUT_ANALYSIS',
       data: analysis
     });
@@ -721,10 +756,260 @@ class XTermController {
     });
   }
 
+  /**
+   * 拦截xterm.js构造函数 - 用于输出监控
+   * 这个方法拦截Terminal构造函数，在xterm实例创建时自动开始监控其输出
+   * 主要用于获取终端的buffer内容变化，不影响命令发送功能
+   * 
+   * 与interceptWebSocket的区别：
+   * - interceptXTerm: 监控xterm实例的buffer变化（客户端渲染层面）
+   * - interceptWebSocket: 监控WebSocket数据流（网络传输层面）
+   * 
+   * 两者互补，提供不同层面的数据监控
+   */
+  interceptXTerm() {
+    console.log('[Content] 设置xterm拦截用于输出监控');
+    
+    // 拦截全局Terminal构造函数
+    if (window.Terminal) {
+      console.log('[Content] 找到Terminal构造函数');
+      const OriginalTerminal = window.Terminal;
+      const self = this;
+      
+      window.Terminal = function(...args) {
+        console.log('[Content] 拦截到Terminal构造调用');
+        const instance = new OriginalTerminal(...args);
+        
+        // 存储实例引用仅用于监控输出，不用于发送命令
+        if (!window._xtermInstancesForMonitoring) {
+          window._xtermInstancesForMonitoring = [];
+        }
+        window._xtermInstancesForMonitoring.push(instance);
+        console.log('[Content] 捕获到xterm实例用于监控:', instance);
+        
+        // 拦截open方法，在终端打开时开始监控
+        const originalOpen = instance.open;
+        instance.open = function(element) {
+          console.log('[Content] xterm.open被调用，开始监控:', element);
+          const result = originalOpen.call(this, element);
+          
+          // 将实例与DOM元素关联，仅用于输出监控
+          element._xtermInstanceForMonitoring = instance;
+          
+          // 开始监听终端输出变化
+          self.startOutputMonitoring(instance, element);
+          
+          return result;
+        };
+        
+        return instance;
+      };
+      
+      // 保持原型链不变
+      window.Terminal.prototype = OriginalTerminal.prototype;
+    }
+    
+    // 检查其他可能的xterm导入方式（如xterm.Terminal）
+    const checkForXTerm = () => {
+      if (window.xterm && window.xterm.Terminal) {
+        console.log('[Content] 找到xterm.Terminal');
+        this.interceptXTermNamespace(window.xterm);
+      }
+    };
+    
+    // 延迟检查，确保xterm库已加载
+    checkForXTerm();
+    setTimeout(checkForXTerm, 1000);
+    setTimeout(checkForXTerm, 3000);
+  }
+  
+  interceptXTermNamespace(xterm) {
+    const OriginalTerminal = xterm.Terminal;
+    const self = this;
+    
+    xterm.Terminal = function(...args) {
+      console.log('[Content] 拦截到xterm.Terminal构造调用');
+      const instance = new OriginalTerminal(...args);
+      
+      if (!window._xtermInstancesForMonitoring) {
+        window._xtermInstancesForMonitoring = [];
+      }
+      window._xtermInstancesForMonitoring.push(instance);
+      console.log('[Content] 捕获到xterm实例用于监控:', instance);
+      
+      const originalOpen = instance.open;
+      instance.open = function(element) {
+        console.log('[Content] xterm.open被调用，开始监控:', element);
+        const result = originalOpen.call(this, element);
+        element._xtermInstanceForMonitoring = instance;
+        self.startOutputMonitoring(instance, element);
+        return result;
+      };
+      
+      return instance;
+    };
+    
+    xterm.Terminal.prototype = OriginalTerminal.prototype;
+  }
+  
+  startOutputMonitoring(instance, element) {
+    console.log('[Content] 开始监控拦截到的xterm实例输出');
+    
+    let lastContent = '';
+    
+    // 监听写入事件
+    if (instance.onWriteParsed) {
+      instance.onWriteParsed(() => {
+        console.log('[Content] 拦截 - xterm onWriteParsed触发');
+        const content = this.getXTermBuffer(instance);
+        if (content !== lastContent) {
+          const newContent = content.slice(lastContent.length);
+          console.log('[Content] 拦截 - 检测到输出变化:', JSON.stringify(newContent));
+          lastContent = content;
+          
+          // 发送分析结果
+          this.analyzeInterceptedOutput(newContent, content);
+        }
+      });
+    }
+    
+    // 轮询检查
+    setInterval(() => {
+      const content = this.getXTermBuffer(instance);
+      if (content && content !== lastContent) {
+        const newContent = content.slice(lastContent.length);
+        console.log('[Content] 拦截 - 轮询检测到输出变化:', JSON.stringify(newContent));
+        lastContent = content;
+        
+        // 发送分析结果
+        this.analyzeInterceptedOutput(newContent, content);
+      }
+    }, 1000);
+  }
+  
+  analyzeInterceptedOutput(newContent, fullContent) {
+    const analysis = {
+      terminalId: 'intercepted',
+      fullOutput: fullContent,
+      newContent: newContent,
+      timestamp: Date.now(),
+      patterns: this.detectPatterns(newContent),
+      commandResult: this.parseCommandResult(newContent, []),
+      nextAction: null
+    };
+
+    console.log('[Content] 拦截分析结果:', analysis);
+
+    // 发送分析结果到sidepanel
+    safeSendMessage({
+      type: 'OUTPUT_ANALYSIS',
+      data: analysis
+    });
+  }
+  
+  // WebSocket拦截已在文件开头立即执行，这里不需要重复实现
+  
+  analyzeWebSocketData(data) {
+    // 过滤控制字符和空数据
+    if (!data || data.length === 0) return;
+    
+    // 移除ANSI转义序列和控制字符
+    const cleanData = data.replace(/\x1b\[[0-9;]*[mGKH]/g, '').replace(/[\x00-\x1f\x7f]/g, '');
+    
+    if (cleanData.trim().length === 0) return;
+    
+    const analysis = {
+      terminalId: 'websocket',
+      fullOutput: cleanData,
+      newContent: cleanData,
+      timestamp: Date.now(),
+      patterns: this.detectPatterns(cleanData),
+      type: 'websocket_output',
+      rawData: data // 保留原始数据
+    };
+    
+    console.log('[Content] WebSocket数据分析:', {
+      清理后: cleanData.substring(0, 100),
+      模式: analysis.patterns,
+      原始数据长度: data.length
+    });
+    
+    // 只分析有意义的数据
+    if (analysis.patterns.length > 0 || cleanData.includes('$') || cleanData.includes('#')) {
+      safeSendMessage({
+        type: 'OUTPUT_ANALYSIS',
+        data: analysis
+      });
+    }
+  }
+
+  handleInterceptedMessage(url, data) {
+    try {
+      const message = typeof data === 'string' ? data : new TextDecoder().decode(data);
+      console.log('[Content] 处理拦截的消息:', message.substring(0, 100));
+      
+      safeSendMessage({
+        type: 'WEBSOCKET_DATA',
+        data: {
+          url: url,
+          message: message,
+          timestamp: Date.now()
+        }
+      });
+      
+      this.analyzeWebSocketData(message);
+    } catch (error) {
+      console.log('[Content] 处理拦截消息失败:', error);
+    }
+  }
+  
+  handleInterceptedSend(url, data) {
+    try {
+      const message = typeof data === 'string' ? data : new TextDecoder().decode(data);
+      console.log('[Content] 处理拦截的发送:', message.substring(0, 100));
+      
+      safeSendMessage({
+        type: 'WEBSOCKET_SEND',
+        data: {
+          url: url,
+          message: message,
+          timestamp: Date.now()
+        }
+      });
+    } catch (error) {
+      console.log('[Content] 处理拦截发送失败:', error);
+    }
+  }
+
+  checkInterceptionStatus() {
+    console.log('[Content] 检查注入脚本拦截状态');
+    
+    // 延迟检查，等待注入脚本加载
+    setTimeout(() => {
+      console.log('[Content] 检查WebSocket是否被注入脚本修改');
+      
+      // 检查注入脚本是否成功修改了WebSocket
+      const wsString = window.WebSocket.toString();
+      const isIntercepted = wsString.includes('WebSocket被创建') || window._webSocketIntercepted;
+      
+      console.log('[Content] WebSocket是否被拦截:', isIntercepted);
+      console.log('[Content] WebSocket函数内容:', wsString.substring(0, 200));
+      
+      if (isIntercepted) {
+        console.log('[Content] ✓ WebSocket拦截成功设置');
+      } else {
+        console.log('[Content] ✗ WebSocket拦截设置失败');
+      }
+    }, 1000);
+  }
+
   generateTerminalId(element) {
     return `terminal_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   }
 }
 
+
+
 // 初始化控制器
 const xtermController = new XTermController();
+window.xtermController = xtermController;
